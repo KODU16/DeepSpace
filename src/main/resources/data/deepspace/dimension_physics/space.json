@@ -1,6 +1,7 @@
 {
   "dimension": "deepspace:space",
   "priority": 0,
+  "ignore_chunks": true,
   "universal_drag": 0.00,
   "base_gravity": [0.0, 0.0, 0.0],
   "base_pressure": 0.0,

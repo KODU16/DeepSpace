@@ -68,7 +68,8 @@ public record SubLevelTransferProbeReplyPacket(
             SubLevelEvents.markClientTransferReady(
                     packet.transferId,
                     player.getUUID(),
-                    packet.expectedSubLevelPresent && packet.expectedPoseReady,
+                    packet.expectedSubLevelPresent,
+                    packet.expectedPoseReady,
                     packet.trackedSubLevelId,
                     packet.dimension, packet.x, packet.y, packet.z, packet.observationTick
             );

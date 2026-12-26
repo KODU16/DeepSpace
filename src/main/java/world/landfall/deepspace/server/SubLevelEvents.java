@@ -67,6 +67,11 @@ public class SubLevelEvents {
             ResourceKey.create(Registries.BIOME, Deepspace.path("space"));
     private static final String VsieControlSeatMountClass = "com.kodu16.vsie.content.controlseat.entity.ControlSeatMountEntity";
     private static final List<PendingEntityRestore> PENDING_ENTITY_RESTORES = new ArrayList<>();
+    // Keep the original hull and immutable snapshot until the destination survives its riding barrier.
+    private static final Map<UUID, PendingTransferCommit> PENDING_TRANSFER_COMMITS = new HashMap<>();
+    private static final Map<UUID, Long> TRANSFER_RETRY_AFTER = new HashMap<>();
+    private record PendingTransferCommit(PreparedJump jump, List<PlayerTransferState> players,
+                                         Map<UUID, ServerLevelPlot> replacements) { }
     private static final List<TransferPhysicsDiagnostic> TRANSFER_PHYSICS_DIAGNOSTICS = new ArrayList<>();
     private static final Map<UUID, Set<UUID>> CLIENT_READY_TRANSFERS = new HashMap<>();
     private static final Map<UUID, String> LAST_PLANET_ENTRY_DIAGNOSTIC = new HashMap<>();
@@ -91,6 +96,11 @@ public class SubLevelEvents {
     public static void onServerStopped(net.neoforged.neoforge.event.server.ServerStoppedEvent event) {
         // Static contacts must not survive a world being closed and reopened in the same process.
         PENDING_PLANET_ENTRIES.clear();
+        TRANSFER_RETRY_AFTER.clear();
+        PENDING_TRANSFER_COMMITS.clear();
+        PENDING_ENTITY_RESTORES.clear();
+        CLIENT_READY_TRANSFERS.clear();
+        TEMPORARY_CHUNK_SYNC_PLAYERS.clear();
     }
 
     @SubscribeEvent
@@ -135,6 +145,14 @@ public class SubLevelEvents {
 
             @Override
             public void onSubLevelRemoved(SubLevel subLevel, SubLevelRemovalReason reason) {
+                boolean pendingReplacement = PENDING_TRANSFER_COMMITS.values().stream().anyMatch(commit ->
+                        commit.replacements().values().stream().anyMatch(plot -> plot.getSubLevel() == subLevel));
+                if (pendingReplacement) {
+                    // Capture the actual removal caller when a later Sable/guard version drops a rebuilt hull.
+                    LOGGER.error("[DEEPSPACE-TRANSFER] phase=DESTINATION_REMOVED_DURING_RESTORE subLevel={} reason={} pose={} bounds={}",
+                            subLevel.getUniqueId(), reason, subLevel.logicalPose().position(), subLevel.getPlot().getBoundingBox(),
+                            new IllegalStateException("Destination sublevel removed before transfer commit"));
+                }
                 if (subLevel instanceof ServerSubLevel serverSubLevel) {
                     container.removeForceLoadTicket(
                             serverSubLevel,
@@ -458,6 +476,9 @@ public class SubLevelEvents {
     }
 
     static boolean claimTransfer(Collection<SubLevel> subLevels, long gameTick) {
+        // A rolled-back hull is still near the atmosphere boundary; do not retry a failed copy every tick.
+        TRANSFER_RETRY_AFTER.entrySet().removeIf(entry -> entry.getValue() <= gameTick);
+        if (subLevels.stream().anyMatch(hull -> TRANSFER_RETRY_AFTER.containsKey(hull.getUniqueId()))) return false;
         return TRANSFER_GUARD.tryClaim(
                 subLevels.stream().map(SubLevel::getUniqueId).toList(),
                 gameTick
@@ -976,13 +997,10 @@ public class SubLevelEvents {
 
         // Force the replacement plot through Sable's full-sync path before the riding barrier can open.
         subLevelPlots.values().forEach(plot -> forceLoadGalaxySubLevel(destinationContainer, plot.getSubLevel()));
-        // The source remains authoritative until the complete destination snapshot exists.
-        for(SubLevel subLevel : compoundSubLevel) {
-            sourceContainer.removeSubLevel(subLevel, SubLevelRemovalReason.REMOVED);
-        }
-        // Removed source UUIDs no longer own an active transfer lock.
-        releaseTransfer(compoundSubLevel);
-        LOGGER.info("[DEEPSPACE-TRANSFER] id={} phase=SOURCE_REMOVED", transferId);
+        // A valid first-tick mass is insufficient: the replacement can disappear on its next Sable tick.
+        PENDING_TRANSFER_COMMITS.put(transferId, new PendingTransferCommit(
+                jump, List.copyOf(movedPlayers), Map.copyOf(subLevelPlots)));
+        LOGGER.info("[DEEPSPACE-TRANSFER] id={} phase=SOURCE_RETAINED_UNTIL_READY", transferId);
 
         restoreTrackedSubLevels(destinationContainer, replacementTracking);
         // Let Sable's normal server tick perform plot tracking without blocking this transfer.
@@ -992,7 +1010,7 @@ public class SubLevelEvents {
                         PlayerTransferState::destinationPosition
                 )
         );
-        // Riding waits for destination mass, not the client probe; the source plot is already gone.
+        // Retain the rollback journal while all clients and the destination physics settle.
         PENDING_ENTITY_RESTORES.add(new PendingEntityRestore(
                 transferId,
                 destinationContainer.getLevel().dimension(),
@@ -1005,7 +1023,7 @@ public class SubLevelEvents {
                 0,
                 0
         ));
-        LOGGER.info("[DEEPSPACE-TRANSFER] id={} phase=SNAPSHOT_RELEASED", transferId);
+        LOGGER.info("[DEEPSPACE-TRANSFER] id={} phase=SNAPSHOT_RETAINED", transferId);
         return true;
     }
 
@@ -1125,7 +1143,9 @@ public class SubLevelEvents {
                 // Apply exactly the same translation as the ship snapshot to preserve everyone's relative position.
                 planned.add(new PlayerTransferState(player.getUUID(), sourcePosition,
                         sourcePosition.add(delta.x, delta.y, delta.z), player.getYRot(), player.getXRot(),
-                        player.isNoGravity(), player.getVehicle() == null ? null : player.getVehicle().getUUID()));
+                        // Space's computed isNoGravity() must not become the flag restored on a planet.
+                        ((world.landfall.deepspace.physics.StoredGravityAccess) player).deepspace$hasStoredNoGravity(),
+                        player.getVehicle() == null ? null : player.getVehicle().getUUID()));
             }
         }
         boolean allChunksReady = true;
@@ -1230,6 +1250,49 @@ public class SubLevelEvents {
             );
         }
         return failed;
+    }
+
+    /** Delete source structures only after every moved player is safely restored on a stable replacement. */
+    private static void commitPendingTransfer(UUID transferId) {
+        PendingTransferCommit commit = PENDING_TRANSFER_COMMITS.remove(transferId);
+        if (commit == null) return;
+        for (SubLevel source : commit.jump().compoundSubLevel()) {
+            commit.jump().sourceContainer().removeSubLevel(source, SubLevelRemovalReason.REMOVED);
+        }
+        releaseTransfer(commit.jump().compoundSubLevel());
+        LOGGER.info("[DEEPSPACE-TRANSFER] id={} phase=SOURCE_REMOVED_AFTER_READY", transferId);
+    }
+
+    /** A failed destination cannot consume the original hull or strand only some of its players. */
+    private static void rollbackPendingTransfer(UUID transferId, String reason) {
+        PendingTransferCommit commit = PENDING_TRANSFER_COMMITS.remove(transferId);
+        if (commit == null) return;
+        // Detach rollback cleanup from the unexpected-removal diagnostic before removing partial copies.
+        long retryAfter = commit.jump().sourceContainer().getLevel().getServer().overworld().getGameTime() + 300L;
+        commit.jump().compoundSubLevel().forEach(hull -> TRANSFER_RETRY_AFTER.put(hull.getUniqueId(), retryAfter));
+        rollbackMovedPlayers(commit.jump(), commit.players());
+        restoreTrackedSubLevels(commit.jump().sourceContainer(), commit.jump().trackedSubLevels());
+        removePlacedSubLevels(commit.jump().destinationContainer(), commit.replacements().values(), transferId);
+        releaseTransfer(commit.jump().compoundSubLevel());
+        TRANSFER_GUARD.release(commit.replacements().values().stream()
+                .map(plot -> plot.getSubLevel().getUniqueId()).toList());
+        CLIENT_READY_TRANSFERS.remove(transferId);
+        for (PlayerTransferState state : commit.players()) {
+            TEMPORARY_CHUNK_SYNC_PLAYERS.remove(state.playerId());
+            ServerPlayer player = commit.jump().sourceContainer().getLevel().getServer().getPlayerList().getPlayer(state.playerId());
+            if (player != null) PacketDistributor.sendToPlayer(player, new SubLevelTransferCompletePacket(
+                    transferId, player.level().dimension().location().toString(), state.vehicleId()));
+        }
+        LOGGER.error("[DEEPSPACE-TRANSFER] id={} phase=SAFE_ROLLBACK reason={} sourceHullRetained=true", transferId, reason);
+    }
+
+    @SubscribeEvent
+    public static void onServerStopping(net.neoforged.neoforge.event.server.ServerStoppingEvent event) {
+        // Resolve incomplete copies before the server saves either dimension on shutdown.
+        for (UUID transferId : List.copyOf(PENDING_TRANSFER_COMMITS.keySet())) {
+            rollbackPendingTransfer(transferId, "server_stopping");
+        }
+        PENDING_ENTITY_RESTORES.clear();
     }
 
     private static void removePlacedSubLevels(
@@ -1631,6 +1694,7 @@ public class SubLevelEvents {
             UUID transferId,
             UUID playerId,
             boolean expectedSubLevelPresent,
+            boolean expectedPoseReady,
             UUID trackedSubLevelId,
             String clientDimension,
             double clientX,
@@ -1654,10 +1718,21 @@ public class SubLevelEvents {
         boolean positionReady = pending.dimension().location().toString().equals(clientDimension)
                 && (seatedTransfer || dx * dx + dy * dy + dz * dz <= 32.0D * 32.0D);
         boolean ready = SubLevelTransferReadiness.canRestoreRiding(
-                expectedSubLevelPresent,
+                expectedSubLevelPresent && expectedPoseReady,
                 expectedSubLevelId,
                 trackedSubLevelId
         ) && positionReady;
+        if (!expectedSubLevelPresent && positionReady && observationTick > 0 && observationTick % 20 == 0) {
+            var server = net.neoforged.neoforge.server.ServerLifecycleHooks.getCurrentServer();
+            ServerLevel destinationLevel = server == null ? null : server.getLevel(pending.dimension());
+            var container = destinationLevel == null ? null : ServerSubLevelContainer.getContainer(destinationLevel);
+            if (container != null && container.getSubLevel(expectedSubLevelId) instanceof ServerSubLevel ship) {
+                // Removing just this observer requests Sable's native start/chunks/finalize bundle next tick.
+                ship.getTrackingPlayers().remove(playerId);
+                LOGGER.info("[DEEPSPACE-TRANSFER] id={} phase=CLIENT_FULL_SYNC_REQUESTED player={} subLevel={}",
+                        transferId, playerId, expectedSubLevelId);
+            }
+        }
         if (!positionReady && !seatedTransfer && observationTick % 20 == 0) {
             ServerLevel level = pending.dimension() == null ? null : net.neoforged.neoforge.server.ServerLifecycleHooks.getCurrentServer().getLevel(pending.dimension());
             Entity entity = level == null ? null : level.getEntity(playerId);
@@ -1684,10 +1759,12 @@ public class SubLevelEvents {
             // Summarize a closed barrier once per second; the client continues probing every tick.
             LOGGER.info(
                     "[DEEPSPACE-TRANSFER] id={} phase=CLIENT_BARRIER_WAIT player={} expectedPresent={} "
+                            + "expectedPoseReady={} "
                             + "expectedSubLevel={} trackedSubLevel={}",
                     transferId,
                     playerId,
                     expectedSubLevelPresent,
+                    expectedPoseReady,
                     expectedSubLevelId,
                     trackedSubLevelId
             );
@@ -1787,6 +1864,20 @@ public class SubLevelEvents {
             int restoreAttempts = pending.restoreAttempts();
             // Never clamp this clock: 401 would disable retries and emit a heartbeat every tick.
             int pollTicks = pending.elapsedTicks() + 1;
+            PendingTransferCommit commit = PENDING_TRANSFER_COMMITS.get(pending.transferId());
+            if (commit != null) {
+                ServerSubLevelContainer destination = level == null ? null : ServerSubLevelContainer.getContainer(level);
+                boolean missingHull = destination == null || pending.protectedSubLevels().stream().anyMatch(id -> {
+                    SubLevel hull = destination.getSubLevel(id);
+                    return hull == null || hull.isRemoved();
+                });
+                // Abort instead of polling a vanished UUID forever after deleting the only usable ship.
+                if (missingHull || pollTicks > 1200) {
+                    rollbackPendingTransfer(pending.transferId(), missingHull ? "destination_missing" : "restore_timeout");
+                    iterator.remove();
+                    continue;
+                }
+            }
             holdPendingPlayers(level, pending);
             // Resolve on each server tick; the client readiness reply opens the riding barrier.
             if (level != null) {
@@ -1806,7 +1897,8 @@ public class SubLevelEvents {
                             pending.transferId()
                     );
                     boolean playersRestored = mayRestoreRiding && restoreNonPassengerPlayers(level, pending);
-                    complete = clientsReady && trackingRestored && ridingRestored && playersRestored;
+                    // Allow one full second of normal Sable ticks before destroying the retained source hull.
+                    complete = pollTicks >= 20 && clientsReady && trackingRestored && ridingRestored && playersRestored;
                 }
             }
             // Periodic heartbeat so a reproduced report shows when the destination sub-level
@@ -1830,6 +1922,7 @@ public class SubLevelEvents {
                 }
             }
             if (complete) {
+                commitPendingTransfer(pending.transferId());
                 LOGGER.info(
                         "[DEEPSPACE-TRANSFER] id={} phase=RESTORE_COMPLETE pollTicks={} resolutionAttempts={}",
                         pending.transferId(),
@@ -1969,6 +2062,13 @@ public class SubLevelEvents {
         pending.protectedPlayerGravity().keySet().forEach(playerId -> {
             Entity entity = level.getEntity(playerId);
             if (entity instanceof ServerPlayer player && player.getVehicle() == null) {
+                Vec3 destination = pending.destinationPlayerPositions().get(playerId);
+                if (destination != null && pending.elapsedTicks() % 10 == 0
+                        && Sable.HELPER.projectOutOfSubLevel(level, player.position()).distanceToSqr(destination) > 4) {
+                    // Server velocity alone cannot stop a dismounted client's falling prediction.
+                    player.connection.teleport(destination.x, destination.y, destination.z,
+                            player.getYRot(), player.getXRot());
+                }
                 player.setDeltaMovement(Vec3.ZERO);
                 player.fallDistance = 0.0F;
             }

@@ -59,6 +59,8 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -102,6 +104,8 @@ public final class InfiniteDimensionsIntegration {
             "minecraft:wither"
     );
     private static final long RETRY_INTERVAL = 20L;
+    // Runtime world registration can be delayed, but a broken integration must not retry indefinitely.
+    private static final int MAX_INITIALIZATION_ATTEMPTS = 5;
     private static final String LEGACY_CHAIN_DEPTH_FILE = "deepspace_infinite_chain.dat";
     private static final String GENERATED_GRAPH_FILE = "deepspace_infinite_graph.dat";
     private static final String FORCED_RING_WORLDS_FILE = "deepspace_forced_ring_worlds.dat";
@@ -109,6 +113,8 @@ public final class InfiniteDimensionsIntegration {
 
     private static MinecraftServer activeServer;
     private static boolean initialized;
+    private static boolean initializationFailed;
+    private static int initializationAttempts;
     private static long nextRetryTick;
     private static final Map<ResourceKey<Level>, Integer> CHAIN_INDICES = new java.util.HashMap<>();
     private static final Map<ResourceKey<Level>, Integer> DIMENSION_INDICES = new java.util.HashMap<>();
@@ -121,6 +127,8 @@ public final class InfiniteDimensionsIntegration {
     private static final Map<ResourceLocation, Boolean> GENERATED_BOSS_ENTITY_TYPES = new java.util.HashMap<>();
     private static Set<ResourceKey<Level>> pendingTextureLevels = Set.of();
     private static final Set<ResourceLocation> PENDING_REJECTED_LEVEL_STORAGE = new HashSet<>();
+    // A failed destination gets bounded retries rather than regenerating on every approach tick.
+    private static final Map<ResourceKey<Level>, GenerationRetry> GENERATION_RETRIES = new java.util.HashMap<>();
 
     private InfiniteDimensionsIntegration() {
     }
@@ -139,12 +147,15 @@ public final class InfiniteDimensionsIntegration {
             return;
         }
         activeServer = event.getServer();
+        initializationFailed = false;
+        initializationAttempts = 0;
+        nextRetryTick = activeServer.overworld().getGameTime() + RETRY_INTERVAL;
         tryInitialize(activeServer);
     }
 
     @SubscribeEvent
     public static void onServerTick(ServerTickEvent.Post event) {
-        if (activeServer == null || event.getServer() != activeServer) {
+        if (activeServer == null || event.getServer() != activeServer || initializationFailed) {
             return;
         }
         if (initialized) {
@@ -175,6 +186,8 @@ public final class InfiniteDimensionsIntegration {
             PENDING_REJECTED_LEVEL_STORAGE.clear();
             activeServer = null;
             initialized = false;
+            initializationFailed = false;
+            initializationAttempts = 0;
             nextRetryTick = 0L;
             CHAIN_INDICES.clear();
             DIMENSION_INDICES.clear();
@@ -185,10 +198,13 @@ public final class InfiniteDimensionsIntegration {
             GENERATED_BOSS_CLASSES.clear();
             GENERATED_BOSS_ENTITY_TYPES.clear();
             pendingTextureLevels = Set.of();
+            GENERATION_RETRIES.clear();
         }
     }
 
     private static void tryInitialize(MinecraftServer server) {
+        if (initialized || initializationFailed) return;
+        initializationAttempts++;
         try {
             boolean graphEnabled = Config.INFINITE_DIMENSIONS_WORMHOLES.get();
             DACHA_ORIGINS.clear();
@@ -244,9 +260,16 @@ public final class InfiniteDimensionsIntegration {
                     "Initialized Infinite Dimensions integration with {} generated galaxies, graphEnabled={}, ringWorldOrigin={}",
                     GENERATED_INDICES.size(), graphEnabled, RingWorldOriginState.resolve(server).enabled()
             );
-        } catch (ReflectiveOperationException | RuntimeException exception) {
-            LOGGER.warn("Infinite Dimensions galaxy is not ready; retrying after invocation/runtime setup: {}",
-                    exception.getMessage());
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError exception) {
+            if (InfiniteDimensionsApi.isPermanentFailure(exception)
+                    || initializationAttempts >= MAX_INITIALIZATION_ATTEMPTS) {
+                initializationFailed = true;
+                LOGGER.error("Infinite Dimensions integration stopped after {} initialization attempt(s); "
+                        + "automatic retries are disabled for this server session", initializationAttempts, exception);
+            } else {
+                LOGGER.warn("Infinite Dimensions setup attempt {}/{} failed; retrying in {} ticks",
+                        initializationAttempts, MAX_INITIALIZATION_ATTEMPTS, RETRY_INTERVAL, exception);
+            }
         }
     }
 
@@ -879,7 +902,7 @@ public final class InfiniteDimensionsIntegration {
         if (brokenSectionCount < 0 || brokenSectionCount >= RING_WORLD_SECTION_COUNT) {
             throw new IllegalArgumentException("Broken section count must be in [0, 3]");
         }
-        if (activeServer == null || server != activeServer) {
+        if (activeServer == null || server != activeServer || !initialized || initializationFailed) {
             throw new IllegalStateException("Infinite Dimensions bridge is not ready");
         }
         Galaxy primary = PlanetRegistry.getGalaxyByDimension(PRIMARY_SPACE);
@@ -1045,7 +1068,7 @@ public final class InfiniteDimensionsIntegration {
 
     /** Materializes one graph neighbor only when any wormhole leading to it is actually reached. */
     public static Planet resolveWormholeDestination(MinecraftServer server, Planet wormhole) {
-        if (!initialized || !wormhole.isWormhole() || server != activeServer) {
+        if (!initialized || initializationFailed || !wormhole.isWormhole() || server != activeServer) {
             return wormhole;
         }
         Galaxy existingTarget = PlanetRegistry.getGalaxyByDimension(wormhole.getDimension());
@@ -1064,6 +1087,11 @@ public final class InfiniteDimensionsIntegration {
         if (sourceIndex == null || targetIndex == null || targetIndex < 0) {
             return wormhole;
         }
+        long gameTime = server.overworld().getGameTime();
+        GenerationRetry retry = GENERATION_RETRIES.get(wormhole.getDimension());
+        if (retry != null && (retry.attempts() >= MAX_INITIALIZATION_ATTEMPTS || gameTime < retry.nextTick())) {
+            return wormhole;
+        }
         try {
             GeneratedSystem next = generateSystem(server, targetIndex);
             Set<ResourceKey<Level>> textureLevels = new HashSet<>(pendingTextureLevels);
@@ -1072,6 +1100,7 @@ public final class InfiniteDimensionsIntegration {
             writeGeneratedIndices(server, GENERATED_INDICES);
             refreshResolvedWormholes();
             pendingTextureLevels = Set.copyOf(textureLevels);
+            GENERATION_RETRIES.remove(wormhole.getDimension());
             PlanetRegistry.syncToAllPlayers();
             LOGGER.info(
                     "Extended Infinite Dimensions wormhole graph from index {} to {} ({}) with {} planets",
@@ -1079,7 +1108,14 @@ public final class InfiniteDimensionsIntegration {
             );
             Planet resolved = PlanetRegistry.getPlanet(wormhole.getId());
             return resolved == null ? wormhole : resolved;
-        } catch (ReflectiveOperationException | RuntimeException exception) {
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError exception) {
+            int attempts = retry == null ? 1 : retry.attempts() + 1;
+            GENERATION_RETRIES.put(wormhole.getDimension(), new GenerationRetry(attempts, gameTime + RETRY_INTERVAL));
+            if (InfiniteDimensionsApi.isPermanentFailure(exception)) {
+                initializationFailed = true;
+                LOGGER.error("Infinite Dimensions integration encountered an incompatible server API; "
+                        + "automatic generation is disabled for this server session", exception);
+            }
             LOGGER.warn("Could not extend Infinite Dimensions wormhole chain from {}", wormhole.getId(), exception);
             return wormhole;
         }
@@ -2169,10 +2205,12 @@ public final class InfiniteDimensionsIntegration {
     private static void disableInfinityShader(MinecraftServer server, ResourceLocation id, ServerLevel level)
             throws ReflectiveOperationException {
         Class<?> optionsClass = InfiniteDimensionsApi.loadClass("options.InfinityOptions");
-        Method access = optionsClass.getMethod("access", Level.class);
-        Object options = access.invoke(null, level);
-        Field dataField = optionsClass.getField("data");
-        CompoundTag data = (CompoundTag) dataField.get(options);
+        // getMethod scans signatures including ofClient(Minecraft), which is unavailable on a dedicated server.
+        var lookup = MethodHandles.publicLookup();
+        var access = lookup.findStatic(optionsClass, "access", MethodType.methodType(optionsClass, Level.class));
+        Object options = InfiniteDimensionsApi.invoke(access, level);
+        var dataField = lookup.findGetter(optionsClass, "data", CompoundTag.class);
+        CompoundTag data = (CompoundTag) InfiniteDimensionsApi.invoke(dataField, options);
         if (data == null) {
             throw new IllegalStateException("Infinite Dimensions options are unavailable for " + id);
         }
@@ -2273,5 +2311,9 @@ public final class InfiniteDimensionsIntegration {
     }
 
     private record RejectedCandidate(boolean previewGenerated) {
+    }
+
+    /** Retry accounting is shared by every relay targeting the same dimension. */
+    private record GenerationRetry(int attempts, long nextTick) {
     }
 }

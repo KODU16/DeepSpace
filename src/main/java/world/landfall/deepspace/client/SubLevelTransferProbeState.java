@@ -187,6 +187,12 @@ public final class SubLevelTransferProbeState {
                 && hasLoadedChunks(container, probe.expectedSubLevelId());
         SubLevel expected = container == null || probe.expectedSubLevelId() == null
                 ? null : container.getSubLevel(probe.expectedSubLevelId());
+        if (!expectedPresent && expected instanceof ClientSubLevel && elapsedTicks > 0 && elapsedTicks % 20 == 0
+                && probe.destinationDimension().equals(minecraft.level.dimension().location().toString())) {
+            // Discard an incomplete local allocation before asking the server to send a fresh full bundle.
+            container.removeSubLevel(expected, dev.ryanhcode.sable.sublevel.storage.SubLevelRemovalReason.REMOVED);
+            expected = null;
+        }
         if (expected instanceof ClientSubLevel clientSubLevel
                 && probe.destinationDimension().equals(minecraft.level.dimension().location().toString())
                 && !probe.ready()) {
@@ -198,11 +204,9 @@ public final class SubLevelTransferProbeState {
                 && (!(expected instanceof ClientSubLevel clientSubLevel)
                         || distanceToDestinationSqr(clientSubLevel.getInterpolator().getInterpolatedPose(), probe)
                                 <= 128.0D * 128.0D);
-        // A repaired local pose alone is insufficient; the destination must send a real snapshot.
-        // The barrier requires retained snapshots; received packets alone can be discarded by Sable's clock.
-        boolean poseSettled = expectedPoseReady && acceptedSnapshots > 0
-                && expected instanceof ClientSubLevel clientSubLevel
-                && !clientSubLevel.getInterpolator().buffer.isEmpty();
+        // Finalization confirms trusted initial server poses and all chunks, even for a stationary ship without UDP updates.
+        boolean poseSettled = expectedPoseReady && expected instanceof ClientSubLevel clientSubLevel
+                && clientSubLevel.isFinalized();
         Entity vehicle = minecraft.player.getVehicle();
         if (elapsedTicks % 20 == 0) {
             LOGGER.info("[DEEPSPACE-TRANSFER-DIAG] id={} side=client tick={} dimension={} player={} oldPosition=({},{},{}) vehicle={} tracked={} hull={} poseReady={} logical={} last={} snapshotBuffer={} seatInputBinding={}",
@@ -306,6 +310,7 @@ public final class SubLevelTransferProbeState {
     private static boolean hasLoadedChunks(ClientSubLevelContainer container, UUID subLevelId) {
         SubLevel subLevel = container.getSubLevel(subLevelId);
         return subLevel instanceof ClientSubLevel clientSubLevel
+                && clientSubLevel.isFinalized()
                 && clientSubLevel.getPlot() != null
                 && !clientSubLevel.getPlot().getLoadedChunks().isEmpty();
     }

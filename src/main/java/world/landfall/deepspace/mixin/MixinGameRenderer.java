@@ -17,7 +17,9 @@ public abstract class MixinGameRenderer {
     private static final float DEFAULT_NEAR_PLANE = 0.05F;
     private static final double RING_OBJ_LOCAL_RADIUS = 42.0;
     private static final double RING_OBJ_SLAB_HEIGHT = 7.0;
-    private static final double RING_FAR_PLANE_MARGIN = 256.0;
+    private static final double CELESTIAL_FAR_PLANE_MARGIN = 256.0;
+    // The outer atmosphere shell extends at most 18 percent beyond the planet mesh.
+    private static final double PLANET_ATMOSPHERE_BOUND_SCALE = 1.18;
 
     @Shadow(remap = false) private float zoom = 1.0F;
     @Shadow(remap = false) private float zoomX;
@@ -45,13 +47,14 @@ public abstract class MixinGameRenderer {
         return DEFAULT_NEAR_PLANE;
     }
 
-    /** 保证投影远平面完整包住所有已提交的环世界边缘，避免模型被视野平面截断。 */
+    /** Includes scaled galaxy planets and atmospheres as well as ring-world edges. */
     private float deepspace$requiredFarPlane() {
         float requiredFar = this.getDepthFar() * 16.0F;
         if (this.minecraft.level == null) {
             return requiredFar;
         }
         var galaxy = PlanetRegistry.getGalaxyByDimension(this.minecraft.level.dimension());
+        boolean galaxyView = galaxy != null;
         if (galaxy == null) {
             // Surface dimensions inherit their ring system's celestial bounds.
             var planet = PlanetRegistry.getPlanetByDimension(this.minecraft.level.dimension());
@@ -65,17 +68,24 @@ public abstract class MixinGameRenderer {
 
         var cameraPosition = this.minecraft.gameRenderer.getMainCamera().getPosition();
         for (var planet : PlanetRegistry.getPlanetsForGalaxy(galaxy.dimension())) {
-            if (!planet.isRingWorldEdge()) {
+            // Surface skies use compressed planet meshes; only their rings need physical bounds.
+            if (!planet.isRingWorldEdge() && (!galaxyView || planet.isHyperRelay())) {
                 continue;
             }
             var size = planet.getBoundingBoxMax().subtract(planet.getBoundingBoxMin());
-            double scale = size.y / RING_OBJ_SLAB_HEIGHT;
-            double objRadius = scale * RING_OBJ_LOCAL_RADIUS;
             double surfaceRadius = size.length() * 0.5;
-            double edgeRadius = Math.max(objRadius, surfaceRadius);
+            double edgeRadius;
+            if (planet.isRingWorldEdge()) {
+                double scale = size.y / RING_OBJ_SLAB_HEIGHT;
+                double objRadius = scale * RING_OBJ_LOCAL_RADIUS;
+                edgeRadius = Math.max(objRadius, surfaceRadius);
+            } else {
+                // Already-scaled bounds cover both size and orbital distance settings.
+                edgeRadius = surfaceRadius * PLANET_ATMOSPHERE_BOUND_SCALE;
+            }
             double farEdge = cameraPosition.distanceTo(planet.getCenter())
                     + edgeRadius
-                    + RING_FAR_PLANE_MARGIN;
+                    + CELESTIAL_FAR_PLANE_MARGIN;
             requiredFar = Math.max(requiredFar, (float) farEdge);
         }
         return requiredFar;

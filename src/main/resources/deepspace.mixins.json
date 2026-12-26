@@ -7,14 +7,22 @@
   "mixins": [
     "MixinEntityGravity",
     "MixinSableDimensionGravity",
+    "MixinSableTransferTracking",
     "MixinFishingHookGravity",
     "MixinBoatGravity",
     "MixinGalaxyChunkMap",
+    "MixinGalaxyEntityTerrain",
+    "MixinSableGalaxyPhysics",
+    "MixinSpaceEntityTracking",
+    "MixinSpaceEntityBounds",
     "MixinGameRenderer",
     "MixinInfinityEffectGiver",
     "MixinLivingEntity"
   ],
   "client": [
+    "MixinSpaceEntityClient",
+    "MixinSpaceEntityRenderer",
+    "MixinSpaceEntityRenderSection",
     "MixinClientPacketListenerTransitionScreen",
     "MixinClientLevelSkyColor",
     "MixinFogRendererPlanetSky",

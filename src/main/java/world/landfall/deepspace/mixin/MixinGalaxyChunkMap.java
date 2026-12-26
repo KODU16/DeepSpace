@@ -1,6 +1,8 @@
 package world.landfall.deepspace.mixin;
 
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import net.minecraft.server.level.ChunkMap;
+import net.minecraft.server.level.ChunkTrackingView;
 import net.minecraft.core.BlockPos;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -12,9 +14,11 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 import world.landfall.deepspace.planet.GalaxyDimensions;
 import world.landfall.deepspace.server.SpaceEntityChunkSupport;
+import world.landfall.deepspace.server.SubLevelEvents;
 
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -25,6 +29,32 @@ public abstract class MixinGalaxyChunkMap {
     @Shadow(remap = false)
     @Final
     private ServerLevel level;
+
+    @Shadow(remap = false)
+    private void applyChunkTrackingView(ServerPlayer player, ChunkTrackingView view) {
+        // Mixin replaces this stub with vanilla's private tracking-view cleanup.
+        throw new AssertionError();
+    }
+
+    @Inject(method = "updateChunkTracking(Lnet/minecraft/server/level/ServerPlayer;)V",
+            at = @At("HEAD"), cancellable = true, remap = false)
+    private void deepspace$skipGalaxyTerrainTracking(ServerPlayer player, CallbackInfo callback) {
+        if (GalaxyDimensions.isGalaxy(this.level.dimension())
+                && !SubLevelEvents.isTemporaryChunkSyncEnabled(player)) {
+            // skipPlayer stops tickets, but vanilla otherwise still diffs and sends a full view area on every move.
+            if (player.getChunkTrackingView() != ChunkTrackingView.EMPTY) {
+                this.applyChunkTrackingView(player, ChunkTrackingView.EMPTY);
+            }
+            callback.cancel();
+        }
+    }
+
+    @ModifyExpressionValue(method = "tick()V", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/server/level/ChunkMap$DistanceManager;inEntityTickingRange(J)Z"), remap = false)
+    private boolean deepspace$sendGalaxyEntityChanges(boolean original) {
+        // Stationary seats and passengers still need updates when their terrain has never been loaded.
+        return original || GalaxyDimensions.isGalaxy(this.level.dimension());
+    }
 
     @Inject(
             method = "readChunk(Lnet/minecraft/world/level/ChunkPos;)Ljava/util/concurrent/CompletableFuture;",
@@ -80,6 +110,7 @@ public abstract class MixinGalaxyChunkMap {
         // Recognize ready entity-ticking chunks without requesting any chunk loads.
         if (this.level.getForcedChunks().contains(ChunkPos.asLong(x, z))
                 || SpaceEntityChunkSupport.isSupportedChunk(this.level, x, z)
+                || SpaceEntityChunkSupport.isLoadedShipChunk(this.level,x,z)
                 || this.level.isPositionEntityTicking(new BlockPos(x << 4, 0, z << 4))) {
             callback.setReturnValue(true);
         }
